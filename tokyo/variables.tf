@@ -1,0 +1,59 @@
+#############################################################
+# Tokyo settings - the ONLY file that differs between
+# singapore/, tokyo/ and ireland/
+#
+# CIDR plan (no overlap anywhere, needed for cross-region peering):
+#   10.<0|1|2>.0.0/16   = hub      (singapore|tokyo|ireland)
+#   10.1<0|1|2>.0.0/16  = spoke1
+#   10.2<0|1|2>.0.0/16  = spoke2
+#############################################################
+variable "region" {
+  description = "AWS region for this folder"
+  default     = "ap-northeast-1"
+}
+
+variable "prefix" {
+  description = "Name prefix for all resources (also keeps global IAM names unique)"
+  default     = "tokyo"
+}
+
+variable "environment" {
+  default = "dev"
+}
+
+#--------------------------- Hub ---------------------------
+variable "hub_vpc_cidr" {
+  default = "10.1.0.0/16"
+}
+
+variable "hub_private_subnet_cidr" {
+  default = "10.1.2.0/24"
+}
+
+#------------------------- Spoke 1 -------------------------
+variable "spoke1_vpc_cidr" {
+  default = "10.11.0.0/16"
+}
+
+variable "spoke1_private_subnet_cidr" {
+  default = "10.11.251.0/24"
+}
+
+#------------------------- Spoke 2 -------------------------
+variable "spoke2_vpc_cidr" {
+  default = "10.21.0.0/16"
+}
+
+variable "spoke2_private_subnet_cidr" {
+  default = "10.21.251.0/24"
+}
+
+#------------------------ Instances ------------------------
+variable "ami_id" {
+  description = "Packer AMI lab-tokyo-fakeservice (AMIs are regional)"
+  default     = "ami-01b926c971d0dc1ae"
+}
+
+variable "instance_type" {
+  default = "t3.micro"
+}

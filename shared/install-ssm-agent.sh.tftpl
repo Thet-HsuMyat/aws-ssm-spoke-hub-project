@@ -1,0 +1,28 @@
+#!/bin/bash
+#############################################################
+# Install SSM Agent from the regional S3 bucket.
+# Traffic path: spoke -> peering -> hub S3 interface endpoint.
+# Shared by singapore/, tokyo/ and ireland/ (region is injected).
+#############################################################
+set -euxo pipefail
+exec > /var/log/user-data.log 2>&1
+
+if systemctl list-unit-files | grep -q amazon-ssm-agent; then
+  echo "SSM Agent already installed"
+  exit 0
+fi
+
+URL="https://s3.${region}.amazonaws.com/amazon-ssm-${region}/latest/debian_amd64/amazon-ssm-agent.deb"
+
+# Retry: new peering routes / DNS can take a few seconds to work
+for i in $(seq 1 10); do
+  if wget -q -O /tmp/amazon-ssm-agent.deb "$URL"; then
+    break
+  fi
+  echo "Download failed (attempt $i), retrying in 15s..."
+  sleep 15
+done
+
+dpkg -i /tmp/amazon-ssm-agent.deb
+systemctl enable --now amazon-ssm-agent
+echo "SSM Agent installation completed."
