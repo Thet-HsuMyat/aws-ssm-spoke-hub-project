@@ -1,8 +1,17 @@
 #!/bin/bash
 #############################################################
-# Install SSM Agent from the regional S3 bucket.
-# Traffic path: spoke -> peering -> hub S3 interface endpoint.
-# Shared by singapore/, tokyo/ and ireland/ (region is injected).
+# Install SSM Agent from S3 through the Singapore hub S3 endpoint.
+#
+# Only the Singapore hub has an S3 interface endpoint, so every
+# region downloads from the Singapore bucket (amazon-ssm-${s3_region}).
+# The .deb is the same in every region; the agent finds its own
+# region from instance metadata, so a Tokyo instance still registers
+# with Tokyo SSM.
+#
+# Paths:
+#   Singapore spokes:      spoke -> peering -> Singapore hub S3 endpoint
+#   Tokyo/Ireland spokes:  spoke -> cross-region peering -> Singapore hub
+#                          (exists only after ../cross-region-peering is applied)
 #############################################################
 set -euxo pipefail
 exec > /var/log/user-data.log 2>&1
@@ -12,14 +21,15 @@ if systemctl list-unit-files | grep -q amazon-ssm-agent; then
   exit 0
 fi
 
-URL="https://s3.${region}.amazonaws.com/amazon-ssm-${region}/latest/debian_amd64/amazon-ssm-agent.deb"
+URL="https://s3.${s3_region}.amazonaws.com/amazon-ssm-${s3_region}/latest/debian_amd64/amazon-ssm-agent.deb"
 
-# Retry: new peering routes / DNS can take a few seconds to work
-for i in $(seq 1 10); do
+# Retry for up to 30 minutes (120 x 15s): Tokyo/Ireland instances boot
+# before cross-region-peering/ is applied, so the path may not exist yet.
+for i in $(seq 1 120); do
   if wget -q -O /tmp/amazon-ssm-agent.deb "$URL"; then
     break
   fi
-  echo "Download failed (attempt $i), retrying in 15s..."
+  echo "Download failed (attempt $i/120), retrying in 15s..."
   sleep 15
 done
 

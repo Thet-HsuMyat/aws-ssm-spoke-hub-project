@@ -4,7 +4,7 @@
 #   ssm.<region>.amazonaws.com          -> ssm endpoint IP
 #   ssmmessages.<region>.amazonaws.com  -> ssmmessages endpoint IP
 #   ec2messages.<region>.amazonaws.com  -> ec2messages endpoint IP
-#   s3.<region>.amazonaws.com (+ *.s3)  -> s3 endpoint IP
+#   s3.<region>.amazonaws.com (+ *.s3)  -> s3 endpoint IP (Singapore only)
 #
 # Each zone is associated with hub + spoke1 + spoke2, so instances
 # in the spokes resolve AWS service names to the hub endpoint IPs.
@@ -57,13 +57,4 @@ resource "aws_route53_record" "endpoint" {
   type    = "A"
   ttl     = 60
   records = [data.aws_network_interface.hub_endpoint[each.value].private_ip]
-}
-
-# S3 virtual-hosted style: <bucket>.s3.<region>.amazonaws.com
-resource "aws_route53_record" "s3_wildcard" {
-  zone_id = aws_route53_zone.endpoint["s3"].zone_id
-  name    = "*.s3.${var.region}.amazonaws.com"
-  type    = "A"
-  ttl     = 60
-  records = [data.aws_network_interface.hub_endpoint["s3"].private_ip]
 }

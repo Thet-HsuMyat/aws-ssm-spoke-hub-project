@@ -3,8 +3,10 @@
 # user_data installs the SSM Agent from S3 via the hub endpoint.
 #############################################################
 locals {
+  # Every region downloads the agent from the Singapore bucket through the
+  # Singapore hub S3 endpoint (the .deb is the same in every region).
   user_data = templatefile("${path.module}/../shared/install-ssm-agent.sh.tftpl", {
-    region = var.region
+    s3_region = var.agent_download_region
   })
 
 }
@@ -25,7 +27,6 @@ resource "aws_instance" "spoke1_instance01" {
     aws_route.hub_to_spoke1,
     aws_route53_zone_association.spoke1,
     aws_route53_record.endpoint,
-    aws_route53_record.s3_wildcard,
     aws_vpc_security_group_ingress_rule.hub_https_from_spoke1,
   ]
 
@@ -51,7 +52,6 @@ resource "aws_instance" "spoke2_instance01" {
     aws_route.hub_to_spoke2,
     aws_route53_zone_association.spoke2,
     aws_route53_record.endpoint,
-    aws_route53_record.s3_wildcard,
     aws_vpc_security_group_ingress_rule.hub_https_from_spoke2,
   ]
 

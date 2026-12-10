@@ -57,3 +57,14 @@ variable "ami_id" {
 variable "instance_type" {
   default = "t3.micro"
 }
+
+#------------------------- S3 / agent -------------------------
+variable "enable_s3_endpoint" {
+  description = "Create the S3 interface endpoint + S3 private hosted zone in this hub. Only Singapore has one; Tokyo/Ireland use it over cross-region peering."
+  default     = false
+}
+
+variable "agent_download_region" {
+  description = "Region whose S3 bucket (amazon-ssm-<region>) user_data downloads the SSM agent from"
+  default     = "ap-southeast-1"
+}

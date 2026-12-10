@@ -1,558 +1,198 @@
-# Private Fake Service Lab — AWS Packer, S3 Gateway Endpoint & SSM Session Manager
+# Multi-Region Hub & Spoke — SSM Session Manager over Private Interface Endpoints
 
-> **Current layout: multi-region Hub & Spoke (Singapore, Tokyo, Ireland)**
->
-> ```
-> singapore/  tokyo/  ireland/   one Terraform root per region (own state)
->   hub-vpc.tf            Hub VPC, subnet, route table
->   spoke-vpcs.tf         Spoke VPC 1 + 2
->   peering.tf            Spoke1<->Hub, Spoke2<->Hub (same region)
->   security-groups.tf    Hub endpoint SG, spoke instance SGs
->   vpc-endpoints.tf      ssm, ssmmessages, ec2messages, s3 (private DNS off)
->   route53-phz.tf        Private hosted zones -> endpoint IPs, attached to hub + spokes
->   iam.tf                SSM role + instance profile
->   spoke-instances.tf    One instance per spoke
->   variables.tf          ONLY file that differs per region (region, CIDRs, AMI)
-> cross-region-peering/
->   peering-singapore-{tokyo,ireland}.tf            Hub <-> Hub
->   peering-{tokyo,ireland}-spokes-singapore-hub.tf  Each Tokyo/Ireland spoke -> Singapore hub
->   remote-spokes-security-groups.tf                 443 allowed spoke -> Singapore endpoints
->   remote-spokes-dns.tf                             Singapore PHZs attached to Tokyo/Ireland spokes
-> shared/                 install-ssm-agent.sh.tftpl (user_data for all regions)
-> archive/old-root-tf/    previous single-region files (reference only)
-> ```
->
-> | Region | Hub | Spoke 1 | Spoke 2 |
-> |---|---|---|---|
-> | Singapore | 10.0.0.0/16 | 10.10.0.0/16 | 10.20.0.0/16 |
-> | Tokyo | 10.1.0.0/16 | 10.11.0.0/16 | 10.21.0.0/16 |
-> | Ireland | 10.2.0.0/16 | 10.12.0.0/16 | 10.22.0.0/16 |
->
-> **Deploy order:** `singapore/` → `tokyo/` → `ireland/` → `cross-region-peering/`
-> (`terraform init && terraform apply` in each). **Destroy in reverse order.**
->
-> The sections below describe the original Osaka lab.
+Private EC2 instances in **Singapore, Tokyo and Ireland** are managed with AWS Systems Manager Session Manager.
+There is **no Internet Gateway, no NAT Gateway, and no VPC endpoint in any spoke VPC**.
 
-## 1. Overview
-
-This repository demonstrates how to set up AWS Systems Manager Session Manager for secure shell access to private EC2 instances without requiring SSH keys, bastion hosts, or direct internet connectivity. The infrastructure is built using Terraform and showcases best practices for secure, private instance management in AWS.
-
-The lab also demonstrates service-to-service communication between Customer, Account, and Statement applications using private IP addresses.
-
-### Architecture
-![AWS Lab Architecture](docs/architecture.png)
-
-**AWS Region:** `ap-northeast-3` (Osaka)
-
-**Application Flow:**
-
-```text
-Developer Laptop
-       |
-       | SSM Port Forwarding
-       | localhost:9001
-       v
-Customer EC2 (:9001)
-       |
-       | TCP 9002
-       v
-Account EC2 (:9002)
-       |
-       | TCP 9003
-       v
-Statement EC2 (:9003)
-```
-
-**SSM Agent Installation Flow:**
-
-```text
-Private EC2
-     |
-     | HTTPS Request
-     v
-S3 Gateway Endpoint
-     |
-     v
-Amazon S3
-     |
-     | SSM Agent Package Response
-     v
-S3 Gateway Endpoint
-     |
-     v
-Private EC2
-     |
-     v
-Install and Start SSM Agent
-```
+- Each region has one **hub VPC** that holds the interface endpoints, plus **two spoke VPCs** that hold the instances.
+- Spokes reach the hub's endpoints through **VPC peering**.
+- **Route 53 private hosted zones (PHZs)** make AWS service names resolve to the endpoints' private IPs.
+- The custom AMI (built with Packer) has the **SSM agent removed**, so every instance downloads it from S3 at first boot.
+- There is **one S3 interface endpoint in Singapore only**. Tokyo and Ireland download the agent from it over **cross-region peering**.
 
 ---
 
-## 2. Objectives
+## 1. Architecture
 
-- Build custom AWS AMIs using Packer.
-- Remove SSM Agent from the custom AMIs.
-- Install SSM Agent through an S3 Gateway Endpoint.
-- Deploy three private EC2 instances.
-- Configure AWS Systems Manager Session Manager.
-- Create dedicated Security Groups for each application.
-- Establish private communication between Customer, Account, and Statement services.
-- Access Customer UI from a local laptop using SSM port forwarding.
-- Understand the difference between S3 Gateway Endpoints and SSM Interface Endpoints.
+```text
+                    ┌─────────────── Singapore (ap-southeast-1) ───────────────┐
+                    │ Hub VPC 10.0.0.0/16                                       │
+                    │   Endpoints: ssm, ssmmessages, ec2messages, s3 (only S3)  │
+                    │   PHZs:      ssm, ssmmessages, ec2messages, s3            │
+                    │ Spoke1 10.10.0.0/16          Spoke2 10.20.0.0/16          │
+                    └──────────────▲─────────────────────────▲──────────────────┘
+                                   │ cross-region peering    │
+                                   │ (hub<->hub, and each    │
+                                   │  remote spoke -> SG hub)│
+   ┌───────── Tokyo (ap-northeast-1) ─────────┐   ┌───────── Ireland (eu-west-1) ─────────┐
+   │ Hub VPC 10.1.0.0/16                      │   │ Hub VPC 10.2.0.0/16                    │
+   │   Endpoints: ssm, ssmmessages, ec2msgs   │   │   Endpoints: ssm, ssmmessages, ec2msgs │
+   │ Spoke1 10.11.0.0/16  Spoke2 10.21.0.0/16 │   │ Spoke1 10.12.0.0/16 Spoke2 10.22.0.0/16│
+   └──────────────────────────────────────────┘   └────────────────────────────────────────┘
+```
 
----
+### Traffic paths
 
-## 3. AWS Infrastructure
-
-| Resource | Configuration |
-|---|---|
-| AWS Region | ap-northeast-3 |
-| VPC | frontend-vpc |
-| EC2 Instances | 3 Private EC2 Instances |
-| Application | Fake Service |
-| Container Image | nicholasjackson/fake-service:v0.23.1 |
-| AMI Builder | Packer |
-| Agent Installation | Amazon S3 |
-| S3 Endpoint | Gateway Endpoint |
-| SSM Connectivity | Interface VPC Endpoints |
-| Remote Access | AWS Systems Manager Session Manager |
-
-### Private EC2 Instances
-
-| Instance | Service | AMI | Application Port |
+| From | Traffic | Goes to | Path |
 |---|---|---|---|
-| EC2 01 | Customer | lab-customer-fakeservice | 9001 |
-| EC2 02 | Account | lab-account-fakeservice | 9002 |
-| EC2 03 | Statement | lab-statement-fakeservice | 9003 |
+| Any spoke | SSM (`ssm`, `ssmmessages`, `ec2messages`) | **Own region's hub** endpoints | Same-region peering |
+| Singapore spoke | Agent download (`s3.ap-southeast-1`) | Singapore hub S3 endpoint | Same-region peering |
+| Tokyo / Ireland spoke | Agent download (`s3.ap-southeast-1`) | **Singapore** hub S3 endpoint | Cross-region peering (spoke -> Singapore hub) |
 
-All three instances use private subnets and an IAM Instance Profile with the `AmazonSSMManagedInstanceCore` policy.
+### CIDR plan (no overlaps, as peering requires)
 
----
-
-## 4. Packer — Custom AMI Creation
-
-Packer is used to build reusable custom AMIs.
-
-### Custom AMIs
-
-1. `lab-customer-fakeservice`
-2. `lab-account-fakeservice`
-3. `lab-statement-fakeservice`
-
-### AMI Configuration
-
-The custom images include:
-
-- Ubuntu operating system.
-- Docker installation.
-- Fake Service Docker image.
-- Application-specific Docker container configuration.
-
-**Important:** SSM Agent is removed from all three custom AMIs so it can be installed and configured during the next deployment stage.
+| Region | Hub | Spoke 1 | Spoke 2 | Hub subnet | Spoke subnets |
+|---|---|---|---|---|---|
+| Singapore `ap-southeast-1` | 10.0.0.0/16 | 10.10.0.0/16 | 10.20.0.0/16 | 10.0.2.0/24 | 10.10.251.0/24, 10.20.251.0/24 |
+| Tokyo `ap-northeast-1` | 10.1.0.0/16 | 10.11.0.0/16 | 10.21.0.0/16 | 10.1.2.0/24 | 10.11.251.0/24, 10.21.251.0/24 |
+| Ireland `eu-west-1` | 10.2.0.0/16 | 10.12.0.0/16 | 10.22.0.0/16 | 10.2.2.0/24 | 10.12.251.0/24, 10.22.251.0/24 |
 
 ---
 
-## 5. S3 Gateway Endpoint — SSM Agent Installation
+## 2. Folder layout
 
-The S3 Gateway Endpoint allows private EC2 instances to download the SSM Agent installation package from Amazon S3 without requiring a NAT Gateway for this S3 access.
-
-### Terraform Configuration
-
-```hcl
-resource "aws_vpc_endpoint" "s3_gateway" {
-  vpc_id            = aws_vpc.frontend_vpc.id
-  service_name      = "com.amazonaws.${var.region}.s3"
-  vpc_endpoint_type = "Gateway"
-
-  route_table_ids = [
-    aws_route_table.frontend_private_rtb01.id,
-    aws_route_table.frontend_private_rtb02.id,
-    aws_route_table.frontend_private_rtb03.id
-  ]
-
-  tags = {
-    Name        = "${var.frontend_prefix}-s3-gateway-endpoint"
-    environment = var.frontend_environment
-  }
-}
-```
-
-### Download Process
-
-1. EC2 User Data executes the SSM Agent download command.
-2. EC2 sends an HTTPS request to Amazon S3.
-3. The private route table directs S3 traffic to the S3 Gateway Endpoint.
-4. The Gateway Endpoint routes the request to Amazon S3.
-5. Amazon S3 returns the SSM Agent package.
-6. The package travels back through the S3 Gateway Endpoint to the EC2 instance.
-7. EC2 installs and starts SSM Agent.
-
-### Ubuntu Installation Commands
-
-```bash
-wget -O /tmp/amazon-ssm-agent.deb \
-  https://s3.${REGION}.amazonaws.com/amazon-ssm-${REGION}/latest/debian_amd64/amazon-ssm-agent.deb
-
-sudo dpkg -i /tmp/amazon-ssm-agent.deb
-
-sudo systemctl enable --now amazon-ssm-agent
-```
-
-**Important:** The S3 Gateway Endpoint provides access to Amazon S3 only. It does not provide connectivity to AWS Systems Manager APIs or Session Manager data channels.
-
----
-
-## 6. AWS Systems Manager — Session Manager
-
-Session Manager provides secure access to private EC2 instances without requiring:
-
-- Public IP addresses.
-- SSH inbound rules.
-- Bastion hosts.
-- Direct inbound access from the laptop.
-
-### IAM Instance Profile
-
-Attach the following AWS managed policy to the EC2 instance role:
+Each folder is its own Terraform root with its own state. No modules are used.
 
 ```text
-AmazonSSMManagedInstanceCore
+singapore/  tokyo/  ireland/       one root per region (identical files except variables.tf)
+  versions.tf, providers.tf        provider + default tags
+  hub-vpc.tf                       hub VPC, private subnet, route table
+  spoke-vpcs.tf                    spoke1 + spoke2 VPC, subnet, route table
+  peering.tf                       spoke1<->hub, spoke2<->hub (same region) + routes
+  security-groups.tf               hub endpoint SG (443 in from spokes), spoke SGs (443 out to hub)
+  vpc-endpoints.tf                 ssm, ssmmessages, ec2messages (+ s3 when enable_s3_endpoint = true)
+  route53-phz.tf                   one PHZ per endpoint, A record -> endpoint ENI IP, attached to hub + spokes
+  iam.tf                           role + instance profile with AmazonSSMManagedInstanceCore
+  spoke-instances.tf               one instance per spoke, user_data installs the SSM agent
+  variables.tf                     region, prefix, CIDRs, AMI, enable_s3_endpoint, agent_download_region
+  outputs.tf                       IDs read by cross-region-peering/
+
+cross-region-peering/              reads the 3 region states (terraform_remote_state)
+  providers.tf                     aliases: singapore, tokyo, ireland
+  region-states.tf                 loads ../<region>/terraform.tfstate outputs
+  peering-singapore-tokyo.tf       Singapore hub <-> Tokyo hub
+  peering-singapore-ireland.tf     Singapore hub <-> Ireland hub
+  peering-tokyo-spokes-singapore-hub.tf     each Tokyo spoke   -> Singapore hub
+  peering-ireland-spokes-singapore-hub.tf   each Ireland spoke -> Singapore hub
+  remote-spokes-security-groups.tf          443: remote spokes -> Singapore endpoint SG
+  remote-spokes-dns.tf             Singapore PHZs (incl. s3) attached to the 4 remote spokes
+
+shared/install-ssm-agent.sh.tftpl  user_data used by all regions
+amis/                              Packer template for the custom AMI (SSM agent removed)
+archive/old-root-tf/               previous single-region files and old README (reference only)
 ```
 
-Attach the IAM Instance Profile to all three EC2 instances.
+### Region differences (`variables.tf` only)
 
-### SSM Interface VPC Endpoints
+| Variable | Singapore | Tokyo | Ireland |
+|---|---|---|---|
+| `region` | ap-southeast-1 | ap-northeast-1 | eu-west-1 |
+| `ami_id` | ami-02b19faa781ad6638 | ami-01b926c971d0dc1ae | ami-01c76717ea57fa939 |
+| `enable_s3_endpoint` | **true** | false | false |
+| `agent_download_region` | ap-southeast-1 | ap-southeast-1 | ap-southeast-1 |
 
-Create the following Interface VPC Endpoints:
+---
 
-| Endpoint | Purpose |
+## 3. Key design points
+
+### Why our own private hosted zones?
+The endpoints use `private_dns_enabled = false`. Endpoint private DNS only works inside the VPC that owns the endpoint, so a spoke on the other side of a peering connection would still resolve the **public** IP. Instead, each endpoint gets a PHZ named after the service, such as `ssm.ap-southeast-1.amazonaws.com`. The PHZ has an apex A record pointing to the endpoint's ENI private IP, and it is associated with the hub and the spokes.
+
+### Why an S3 *interface* endpoint, not a gateway endpoint?
+A gateway endpoint is a route-table target and **can't be used across VPC peering**. An interface endpoint is an ENI with a private IP, so any peered VPC can reach it.
+
+### Why only one S3 endpoint?
+The SSM agent package is the same in every region, and the agent detects its region from instance metadata. All instances can therefore download from `amazon-ssm-ap-southeast-1` through the single Singapore S3 endpoint. Only the Singapore S3 PHZ is shared with the Tokyo and Ireland spokes.
+
+### Why do remote spokes peer directly with the Singapore hub?
+VPC peering is **not transitive**. A Tokyo spoke can't pass through the Tokyo hub to reach Singapore, so each remote spoke has its own peering with the Singapore hub.
+
+### PHZ associations across regions
+The zones are created with the hub VPC inline and `lifecycle { ignore_changes = [vpc] }`. Spokes, including cross-region spokes (using `vpc_region`), are added with `aws_route53_zone_association`, so applying one folder doesn't remove associations made by another.
+
+### user_data timing
+`user_data` runs **only at first boot**. The script retries the download **120 x 15 s (30 min)**, then runs `dpkg -i` and `systemctl enable --now amazon-ssm-agent`. The instances `depends_on` their routes, PHZ records and associations, and SG rules, so the network path is usually ready before the instance starts.
+
+---
+
+## 4. Deploy
+
+Prerequisites: Terraform, AWS CLI v2, the Session Manager plugin, and the Packer AMI in each region.
+
+**The order matters.** `cross-region-peering/` reads the other three states, and the Tokyo and Ireland instances need the Singapore S3 endpoint.
+
+```bash
+cd singapore               && terraform init && terraform apply
+cd ../tokyo                && terraform init && terraform apply
+cd ../ireland              && terraform init && terraform apply
+cd ../cross-region-peering && terraform init && terraform apply
+```
+
+> Apply `cross-region-peering/` **within 30 minutes** of the Tokyo and Ireland instances launching. If you miss that window, the download has given up, so replace the instances in `tokyo/` and `ireland/`:
+> ```bash
+> terraform apply -replace=aws_instance.spoke1_instance01 -replace=aws_instance.spoke2_instance01
+> ```
+
+**Destroy in reverse order:** `cross-region-peering/` -> `ireland/` -> `tokyo/` -> `singapore/`.
+
+---
+
+## 5. Verify
+
+### From your laptop
+
+```bash
+for r in ap-southeast-1 ap-northeast-1 eu-west-1; do
+  aws ssm describe-instance-information --region $r \
+    --query 'InstanceInformationList[].[InstanceId,PingStatus]' --output table
+done
+```
+You should see 2 instances `Online` per region. Start a session using each region's `session_manager_commands` output:
+```bash
+aws ssm start-session --region ap-northeast-1 --target <instance-id>
+```
+
+### Inside an instance
+
+Session Manager opens `sh`. Run `bash` first, and paste one command at a time.
+
+```bash
+nslookup ssm.<own-region>.amazonaws.com       # own hub: 10.0.2.x / 10.1.2.x / 10.2.2.x
+nslookup s3.ap-southeast-1.amazonaws.com      # Singapore hub 10.0.2.x, from every region
+sudo cat /var/log/user-data.log               # wget ... break -> dpkg -i -> "SSM Agent installation completed."
+```
+
+A `ValidationError` or `BadRequest` reply from `curl https://ssm.<region>.amazonaws.com/` is a **good** sign: TLS reached the endpoint, and only the request body was invalid.
+
+### Verified results
+
+| Instance | `ssm.<region>` resolves to | `s3.ap-southeast-1` resolves to | Result |
+|---|---|---|---|
+| Tokyo spoke2 | 10.1.2.52 (Tokyo hub) | 10.0.2.237 (Singapore hub) | Downloaded on attempt 1, agent 3.3.5828.0, Online |
+| Ireland spoke | 10.2.2.42 (Ireland hub) | 10.0.2.237 (Singapore hub) | Online |
+
+---
+
+## 6. Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Instance never appears in SSM | Agent not downloaded: missing S3 PHZ, route, or SG rule | Check `/var/log/user-data.log`. Fix the path, then `-replace` the instance |
+| `nslookup` returns a public IP | PHZ not associated with that spoke VPC | Check the associations in `route53-phz.tf` / `remote-spokes-dns.tf` |
+| `local.singapore is object with no attributes` | `singapore/` not applied, or destroyed (empty state) | Apply `singapore/` first |
+| Plan recreates endpoints or instances | Resources were deleted in the console | Let Terraform recreate them, and don't make changes in the console |
+| `sh: tailsudo: not found` | Multi-line paste into the `sh` session | Press Enter, run `bash`, and paste one command at a time |
+
+---
+
+## 7. Concepts learned
+
+| Concept | Takeaway |
 |---|---|
-| com.amazonaws.ap-northeast-3.ssm | Systems Manager API communication |
-| com.amazonaws.ap-northeast-3.ssmmessages | Session Manager data channel |
-
-Enable Private DNS for the endpoints.
-
-The SSM Endpoint Security Group must allow inbound TCP 443 from `session_manager_sg`.
-
-The EC2 instances must be able to send outbound TCP 443 to the endpoint security group.
-
-### PC to AWS SSM Connection Flow
-
-```text
-Developer Laptop
-       |
-       v
-AWS CLI
-       |
-       v
-Session Manager Plugin
-       |
-       | 1. StartSession API
-       v
-SSM Public API Endpoint
-ssm.ap-northeast-3.amazonaws.com
-       |
-       v
-AWS Systems Manager
-       |
-       | Session setup
-       v
-Public ssmmessages Endpoint
-ssmmessages.ap-northeast-3.amazonaws.com
-       |
-       | WebSocket Data Channel
-       v
-Session Manager Plugin
-```
-
-### Private EC2 to AWS SSM Connection Flow
-
-```text
-Private EC2
-     |
-     v
-SSM Agent
-     |
-     | HTTPS / WSS TCP 443
-     v
-SSM Interface VPC Endpoint
-     |
-     v
-AWS Systems Manager
-```
-
-The laptop uses public AWS service endpoints, while private EC2 instances use VPC Interface Endpoints.
-
----
-
-## 7. Security Groups
-
-Dedicated Security Groups are used to control application communication.
-
-### Customer Security Group
-
-```text
-Name: customer_sg
-
-Inbound:
-- No application inbound rule required for this flow.
-
-Outbound:
-- TCP 9002 → Account SG
-```
-
-### Account Security Group
-
-```text
-Name: account_sg
-
-Inbound:
-- TCP 9002 ← Customer SG
-
-Outbound:
-- TCP 9003 → Statement SG
-```
-
-### Statement Security Group
-
-```text
-Name: statement_sg
-
-Inbound:
-- TCP 9003 ← Account SG
-
-Outbound:
-- No application outbound rule required for this flow.
-```
-
-### Session Manager Security Group
-
-```text
-Name: session_manager_sg
-
-Attached to:
-- Customer EC2
-- Account EC2
-- Statement EC2
-
-Outbound:
-- TCP 443 → SSM Endpoint SG
-
-Inbound:
-- No application inbound ports required.
-```
-
-### SSM Endpoint Security Group
-
-```text
-Name: ssm_endpoint_sg
-
-Inbound:
-- TCP 443 ← session_manager_sg
-
-Attached to:
-- SSM Interface VPC Endpoints
-```
-
-Security Groups are stateful, so response traffic for allowed connections is automatically permitted.
-
----
-
-## 8. Application Deployment and Upstream Communication
-
-The Fake Service applications communicate through private IP addresses.
-
-### Customer Service
-
-```text
-Service Name: customer
-Port: 9001
-Upstream:
-http://ACCOUNT_PRIVATE_IP:9002
-```
-
-### Account Service
-
-```text
-Service Name: account
-Port: 9002
-Upstream:
-http://STATEMENT_PRIVATE_IP:9003
-```
-
-### Statement Service
-
-```text
-Service Name: statement
-Port: 9003
-Upstream:
-No upstream service
-```
-
-### Communication Flow
-
-```text
-Customer :9001
-     |
-     | UPSTREAM_URIS
-     v
-Account Private IP :9002
-     |
-     | UPSTREAM_URIS
-     v
-Statement Private IP :9003
-```
-
-Terraform references the private IP addresses of the target instances when configuring the upstream service URLs.
-
----
-
-## 9. Access Customer UI Using SSM Port Forwarding
-
-The Customer application is deployed in a private EC2 instance, so it cannot be accessed directly through a public IP.
-
-Use SSM port forwarding from the local laptop.
-
-### Step 1 — Start SSM Port Forwarding
-
-Run this command in a new terminal on the local Ubuntu laptop:
-
-```bash
-aws ssm start-session \
-  --target CUSTOMER_INSTANCE_ID \
-  --document-name AWS-StartPortForwardingSession \
-  --parameters '{"portNumber":["9001"],"localPortNumber":["9001"]}' \
-  --region ap-northeast-3 \
-  --profile lesson-prod-admin
-```
-
-### Step 2 — Open Customer UI
-
-Open the browser:
-
-```text
-http://localhost:9001/ui/
-```
-
-### Step 3 — Keep the Session Running
-
-Keep the port-forwarding terminal open while accessing the Customer UI.
-
-The browser communicates with the local forwarded port, and the Session Manager Plugin forwards the traffic to Customer EC2 port 9001.
-
----
-
-## 10. Testing and Verification
-
-### Verify connecting SSM session to instance
-
-```bash
-session start
-aws ssm start-session \
-  --target [instance-id] \
-  --region ap-northeast-3 \
-  --profile lesson-prod-admin
-```
-
-### Verify SSM Agent Status
-
-```bash
-sudo systemctl status amazon-ssm-agent
-```
-
-### Verify Docker Containers
-
-```bash
-sudo docker ps -a
-```
-
-### Verify Customer Service
-
-```bash
-curl http://localhost:9001
-```
-
-### Verify Account Service
-
-```bash
-curl http://localhost:9002
-```
-
-### Verify Statement Service
-
-```bash
-curl http://localhost:9003
-```
-
-### Test Customer to Account
-
-Run from Customer EC2:
-
-```bash
-curl http://ACCOUNT_PRIVATE_IP:9002
-```
-
-### Test Account to Statement
-
-Run from Account EC2:
-
-```bash
-curl http://STATEMENT_PRIVATE_IP:9003
-```
-
-### Verify Session Manager in PC Terminal
-
-```bash
-aws ssm describe-instance-information \
-  --region ap-northeast-3 \
-  --profile lesson-prod-admin
-```
-
-Check that all three instances are registered and online.
-
----
-
-## 11. Important Concepts Learned
-
-| Concept | Description |
-|---|---|
-| Packer | Builds reusable custom AMIs |
-| AMI | Template used to launch EC2 instances |
-| S3 Gateway Endpoint | Provides private access to Amazon S3 |
-| SSM Agent | Runs on EC2 and communicates with Systems Manager |
-| IAM Instance Profile | Provides AWS permissions to EC2 |
-| SSM Interface Endpoint | Provides private connectivity to SSM services |
-| Session Manager | Provides secure access to private EC2 |
-| Session Manager Plugin | Establishes the local session and data channel |
-| Port Forwarding | Allows access to private application ports from a local laptop |
-
----
-
-## 12. Final Lab Architecture Summary
-
-This lab demonstrates a complete private application deployment using AWS infrastructure.
-
-- Built three custom application AMIs using Packer.
-- Removed SSM Agent from the custom AMIs.
-- Deployed three private EC2 instances.
-- Created an S3 Gateway Endpoint for SSM Agent installation.
-- Installed SSM Agent through EC2 User Data.
-- Configured IAM Instance Profiles and SSM Interface Endpoints.
-- Configured dedicated application Security Groups.
-- Established Customer → Account → Statement communication using private IP addresses.
-- Connected to private EC2 instances using AWS Systems Manager Session Manager.
-- Accessed Customer UI from a local laptop using SSM port forwarding.
-
-**Final Result:** Successfully deployed and accessed a three-tier Fake Service application in private AWS subnets without requiring public IP addresses or inbound SSH access.
-
----
-
-## What This Repository Is About
-
-This project provides a complete infrastructure-as-code solution for:
-
-- **Secure Remote Access**: Connect to private EC2 instances using AWS Session Manager without exposing them to the internet
-- **Zero Trust Architecture**: No SSH keys, no bastion hosts, no direct internet access required
-- **Custom AMI Integration**: Demonstrates how to install SSM Agent on custom AMIs that don't have it pre-installed
-- **VPC Endpoints**: Private connectivity to AWS services without internet gateway dependency
-- **S3 Gateway Endpoint**: Cost-effective S3 access for downloading SSM Agent packages
+| Interface vs gateway endpoint | Only an interface endpoint (an ENI with a private IP) works across peering |
+| Endpoint private DNS | Only applies inside the endpoint's own VPC, so PHZs are needed for spokes |
+| VPC peering | Not transitive. Cross-region peering needs a requester (`peer_region`) and an accepter |
+| PHZ association | One zone can be attached to VPCs in other regions (`vpc_region`) |
+| SSM agent >= 3.3.40.0 | Uses `ssmmessages` and doesn't need `ec2messages` (kept for older agents) |
+| `for_each` with a conditional | `cond ? ["s3"] : []` creates the S3 endpoint in Singapore only |
+| `terraform_remote_state` | Lets one root read the outputs of other roots |
+| user_data | Runs once at first boot, so the network must be ready (`depends_on` + retries) |

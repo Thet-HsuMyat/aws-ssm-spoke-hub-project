@@ -1,12 +1,17 @@
 #############################################################
-# Interface endpoints in the HUB (ssm, ssmmessages, ec2messages, s3)
+# Interface endpoints in the HUB (ssm, ssmmessages, ec2messages)
+# + s3 only where var.enable_s3_endpoint = true (Singapore). Tokyo and
+# Ireland spokes download the agent through the Singapore S3 endpoint.
 #
 # private_dns_enabled = false : AWS-managed private DNS only works
 # inside the hub VPC. We create our own private hosted zones in
 # route53-phz.tf and attach them to the hub AND both spokes.
 #############################################################
 locals {
-  endpoint_services = ["ssm", "ssmmessages", "ec2messages", "s3"]
+  endpoint_services = concat(
+    ["ssm", "ssmmessages", "ec2messages"],
+    var.enable_s3_endpoint ? ["s3"] : []
+  )
 }
 
 resource "aws_vpc_endpoint" "hub" {
