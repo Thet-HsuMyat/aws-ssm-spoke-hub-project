@@ -14,20 +14,27 @@ There is **no Internet Gateway, no NAT Gateway, and no VPC endpoint in any spoke
 ## 1. Architecture
 
 ```text
-                    ┌─────────────── Singapore (ap-southeast-1) ───────────────┐
-                    │ Hub VPC 10.0.0.0/16                                       │
-                    │   Endpoints: ssm, ssmmessages, ec2messages, s3 (only S3)  │
-                    │   PHZs:      ssm, ssmmessages, ec2messages, s3            │
-                    │ Spoke1 10.10.0.0/16          Spoke2 10.20.0.0/16          │
-                    └──────────────▲─────────────────────────▲──────────────────┘
-                                   │ cross-region peering    │
-                                   │ (hub<->hub, and each    │
-                                   │  remote spoke -> SG hub)│
-   ┌───────── Tokyo (ap-northeast-1) ─────────┐   ┌───────── Ireland (eu-west-1) ─────────┐
-   │ Hub VPC 10.1.0.0/16                      │   │ Hub VPC 10.2.0.0/16                    │
-   │   Endpoints: ssm, ssmmessages, ec2msgs   │   │   Endpoints: ssm, ssmmessages, ec2msgs │
-   │ Spoke1 10.11.0.0/16  Spoke2 10.21.0.0/16 │   │ Spoke1 10.12.0.0/16 Spoke2 10.22.0.0/16│
-   └──────────────────────────────────────────┘   └────────────────────────────────────────┘
+ SINGAPORE (ap-southeast-1)
+ ┌──────────────────────────────────────────────────────────────┐
+ │  Hub 10.0.0.0/16   endpoints: ssm, ssmmessages, ec2messages, │
+ │                               s3  <── only S3 endpoint       │
+ │      ▲                    ▲                                  │
+ │  Spoke1 10.10/16      Spoke2 10.20/16                        │
+ └──────▲───────────────────────────────────────▲───────────────┘
+        │ cross-region peering (S3 download)    │ cross-region peering (S3 download)
+        │ Tokyo spoke1/spoke2 -> Singapore hub  │ Ireland spoke1/spoke2 -> Singapore hub
+ TOKYO (ap-northeast-1)                   IRELAND (eu-west-1)
+ ┌──────────────────────────────────┐     ┌──────────────────────────────────┐
+ │  Spoke1 10.11/16  Spoke2 10.21/16│     │  Spoke1 10.12/16  Spoke2 10.22/16│
+ │      ▼                ▼          │     │      ▼                ▼          │
+ │  Hub 10.1.0.0/16                 │     │  Hub 10.2.0.0/16                 │
+ │  endpoints: ssm, ssmmessages,    │     │  endpoints: ssm, ssmmessages,    │
+ │             ec2messages          │     │             ec2messages          │
+ └──────────────────────────────────┘     └──────────────────────────────────┘
+
+ ▲ / ▼ = VPC peering.  SSM traffic -> own region's hub.  S3 download -> Singapore hub.
+ No hub <-> hub peering: peering is not transitive, so each remote spoke peers
+ directly with the Singapore hub.
 ```
 
 ### Traffic paths
@@ -69,8 +76,6 @@ singapore/  tokyo/  ireland/       one root per region (identical files except v
 cross-region-peering/              reads the 3 region states (terraform_remote_state)
   providers.tf                     aliases: singapore, tokyo, ireland
   region-states.tf                 loads ../<region>/terraform.tfstate outputs
-  peering-singapore-tokyo.tf       Singapore hub <-> Tokyo hub
-  peering-singapore-ireland.tf     Singapore hub <-> Ireland hub
   peering-tokyo-spokes-singapore-hub.tf     each Tokyo spoke   -> Singapore hub
   peering-ireland-spokes-singapore-hub.tf   each Ireland spoke -> Singapore hub
   remote-spokes-security-groups.tf          443: remote spokes -> Singapore endpoint SG
@@ -110,7 +115,7 @@ VPC peering is **not transitive**. A Tokyo spoke can't pass through the Tokyo hu
 The zones are created with the hub VPC inline and `lifecycle { ignore_changes = [vpc] }`. Spokes, including cross-region spokes (using `vpc_region`), are added with `aws_route53_zone_association`, so applying one folder doesn't remove associations made by another.
 
 ### user_data timing
-`user_data` runs **only at first boot**. The script retries the download **120 x 15 s (30 min)**, then runs `dpkg -i` and `systemctl enable --now amazon-ssm-agent`. The instances `depends_on` their routes, PHZ records and associations, and SG rules, so the network path is usually ready before the instance starts.
+`user_data` runs **only at first boot**. The script retries the download **120 x 15 s (30 min)**, and each `wget` attempt times out after 10 s (`--timeout=10 --tries=1`) so it looks up DNS again on every try. It then runs `dpkg -i` and `systemctl enable --now amazon-ssm-agent`. The instances `depends_on` their routes, PHZ records and associations, and SG rules, so the network path is usually ready before the instance starts.
 
 ---
 
