@@ -25,8 +25,11 @@ URL="https://s3.${s3_region}.amazonaws.com/amazon-ssm-${s3_region}/latest/debian
 
 # Retry for up to 30 minutes (120 x 15s): Tokyo/Ireland instances boot
 # before cross-region-peering/ is applied, so the path may not exist yet.
+# --timeout=10 --tries=1: each attempt fails fast and the next attempt
+# looks up DNS again. wget's defaults (900s timeout, 20 tries, DNS
+# cached per run) can keep one attempt stuck on the public S3 IP for hours.
 for i in $(seq 1 120); do
-  if wget -q -O /tmp/amazon-ssm-agent.deb "$URL"; then
+  if wget -q --timeout=10 --tries=1 -O /tmp/amazon-ssm-agent.deb "$URL"; then
     break
   fi
   echo "Download failed (attempt $i/120), retrying in 15s..."
